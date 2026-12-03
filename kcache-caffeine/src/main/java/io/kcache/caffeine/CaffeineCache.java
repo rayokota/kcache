@@ -23,9 +23,10 @@ import com.github.benmanes.caffeine.cache.Scheduler;
 import io.kcache.CacheLoader;
 import io.kcache.utils.InMemoryCache;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * An in-memory cache with bounded size.
@@ -134,9 +135,12 @@ public class CaffeineCache<K, V> extends InMemoryCache<K, V> {
 
     @Override
     public void clear() {
-        // Iterate the delegate rather than the Caffeine cache, since Caffeine's
-        // views skip entries that have expired but not yet been evicted.
-        for (K key : new ArrayList<>(delegate().keySet())) {
+        // Collect keys from both maps: the delegate holds expired entries that
+        // Caffeine's views skip, and Caffeine can hold entries removed from the
+        // delegate through subCache()/descendingCache() views.
+        Set<K> keys = new HashSet<>(delegate().keySet());
+        keys.addAll(cache.asMap().keySet());
+        for (K key : keys) {
             delete(key);
         }
     }

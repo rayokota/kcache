@@ -24,7 +24,9 @@ import io.kcache.CacheLoader;
 import io.kcache.utils.InMemoryCache;
 import java.time.Duration;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * An in-memory cache with bounded size.
@@ -133,7 +135,12 @@ public class CaffeineCache<K, V> extends InMemoryCache<K, V> {
 
     @Override
     public void clear() {
-        for (K key : cache.asMap().keySet()) {
+        // Collect keys from both maps: the delegate holds expired entries that
+        // Caffeine's views skip, and Caffeine can hold entries removed from the
+        // delegate through subCache()/descendingCache() views.
+        Set<K> keys = new HashSet<>(delegate().keySet());
+        keys.addAll(cache.asMap().keySet());
+        for (K key : keys) {
             delete(key);
         }
     }
@@ -153,8 +160,11 @@ public class CaffeineCache<K, V> extends InMemoryCache<K, V> {
     }
 
     private void delete(K key) {
-        cache.asMap().computeIfPresent(key, (k, oldValue) -> {
-            delegate().remove(k, oldValue);
+        // Use compute rather than computeIfPresent, since the latter skips
+        // entries that have expired but not yet been evicted, which would
+        // leave them in the delegate until maintenance runs.
+        cache.asMap().compute(key, (k, oldValue) -> {
+            delegate().remove(k);
             return null;
         });
     }

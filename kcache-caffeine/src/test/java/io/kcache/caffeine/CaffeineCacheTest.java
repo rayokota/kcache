@@ -76,4 +76,21 @@ public class CaffeineCacheTest {
         cache.clear();
         assertTrue(cache.isEmpty());
     }
+
+    @Test
+    public void testRemoveAndClearOfExpiredEntries() throws Exception {
+        CaffeineCache<Integer, String> cache =
+            new CaffeineCache<>(null, Duration.ofMillis(100), null, Comparator.naturalOrder());
+        cache.put(1, "one");
+        cache.put(2, "two");
+        cache.put(3, "three");
+        Thread.sleep(300);
+        // Expired entries must be removed from the delegate synchronously,
+        // without waiting for Caffeine's maintenance to run
+        cache.remove(1);
+        assertNull(cache.get(1));
+        cache.clear();
+        assertTrue(cache.isEmpty());
+        assertNull(cache.get(2));
+    }
 }

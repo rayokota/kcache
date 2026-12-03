@@ -138,6 +138,13 @@ public class CaffeineCache<K, V> extends InMemoryCache<K, V> {
         }
     }
 
+    /**
+     * Performs any pending maintenance, such as evictions, synchronously.
+     */
+    void cleanUp() {
+        cache.cleanUp();
+    }
+
     private void write(K key, V value) {
         cache.asMap().compute(key, (k, oldValue) -> {
             delegate().put(k, value);

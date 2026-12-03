@@ -23,6 +23,7 @@ import com.github.benmanes.caffeine.cache.Scheduler;
 import io.kcache.CacheLoader;
 import io.kcache.utils.InMemoryCache;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Map;
 
@@ -133,7 +134,9 @@ public class CaffeineCache<K, V> extends InMemoryCache<K, V> {
 
     @Override
     public void clear() {
-        for (K key : cache.asMap().keySet()) {
+        // Iterate the delegate rather than the Caffeine cache, since Caffeine's
+        // views skip entries that have expired but not yet been evicted.
+        for (K key : new ArrayList<>(delegate().keySet())) {
             delete(key);
         }
     }
@@ -153,8 +156,11 @@ public class CaffeineCache<K, V> extends InMemoryCache<K, V> {
     }
 
     private void delete(K key) {
-        cache.asMap().computeIfPresent(key, (k, oldValue) -> {
-            delegate().remove(k, oldValue);
+        // Use compute rather than computeIfPresent, since the latter skips
+        // entries that have expired but not yet been evicted, which would
+        // leave them in the delegate until maintenance runs.
+        cache.asMap().compute(key, (k, oldValue) -> {
+            delegate().remove(k);
             return null;
         });
     }

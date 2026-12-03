@@ -124,15 +124,15 @@ public class KafkaCache<K, V> implements Cache<K, V> {
         CLOSED
     }
 
-    // Changed only under this, and read without it as well.
+    // Changed only under lock, and read without it as well.
     private volatile Lifecycle lifecycle = Lifecycle.NEW;
-    // Changed only under this: why init has not made the cache ready, once it has failed or the
+    // Changed only under lock: why init has not made the cache ready, once it has failed or the
     // cache is closed first, so that the syncs waiting for it fail. So a CLOSED cache was ready
     // just when this is null. Read without the lock as well.
     private volatile Throwable initFailure;
-    // Guarded by this: the thread running init, while one runs, which close() waits for.
+    // Guarded by lock: the thread running init, while one runs, which close() waits for.
     private Thread initThread;
-    // Guarded by this: whether close() was called from an update handler during init, on the
+    // Guarded by lock: whether close() was called from an update handler during init, on the
     // init thread or the reader thread, neither of which can wait for init to end: init closes
     // the cache once it ends.
     private boolean closeOnInitEnd;
@@ -141,8 +141,11 @@ public class KafkaCache<K, V> implements Cache<K, V> {
     // restCloseLock.
     private boolean restClosed;
     // Held while the rest is closed, so that a second close() waits for the first to have closed
-    // it, rather than return while it still closes. Not this, which syncs use meanwhile.
+    // it, rather than return while it still closes. Not lock, which syncs use meanwhile.
     private final Object restCloseLock = new Object();
+    // Guards the cache's lifecycle and the state shared with the reader thread. A private
+    // object rather than this, so that no code outside the class can hold or wait on it.
+    private final Object lock = new Object();
     private boolean skipValidation;
     private boolean requireCompact;
     private boolean readOnly;
@@ -161,12 +164,12 @@ public class KafkaCache<K, V> implements Cache<K, V> {
     private KafkaCacheConfig config;
     private final Map<Integer, Long> lastWrittenOffsets = new ConcurrentHashMap<>();
     private final Queue<CompletableFuture<Integer>> syncCallbacks = new ArrayDeque<>();
-    // Guarded by this: once the reader thread has stopped, no sync is read for; and what it died
+    // Guarded by lock: once the reader thread has stopped, no sync is read for; and what it died
     // of, if it did, rather than stop as the cache closed. Written under the lock, but read
     // without it by syncs waiting for their own writes.
     private volatile boolean readerStopped;
     private Throwable readerFailure;
-    // Guarded by this: whether the reader thread waits on its idle poll, which only a wakeup cuts
+    // Guarded by lock: whether the reader thread waits on its idle poll, which only a wakeup cuts
     // short for a sync. A reader that is reading reads for a sync next without one.
     private boolean readerIdle;
 
@@ -312,7 +315,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
 
     @Override
     public void init() throws CacheInitializationException {
-        synchronized (this) {
+        synchronized (lock) {
             switch (lifecycle) {
                 case INITIALIZING:
                 case INITIALIZED:
@@ -347,7 +350,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
             throw t;
         } finally {
             boolean closeNow;
-            synchronized (this) {
+            synchronized (lock) {
                 // All in one, so that no other init can start before this one has ended.
                 if (failure != null) {
                     // Unless closed meanwhile, another init may be tried. A cache made ready,
@@ -364,7 +367,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
                 closeNow = closeOnInitEnd;
                 closeOnInitEnd = false;
                 // Syncs waiting for init, and a close() waiting for it to end, go on.
-                notifyAll();
+                lock.notifyAll();
             }
             if (closeNow) {
                 closeAfterInit(failure);
@@ -479,7 +482,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
                 throw new CacheInitializationException("Failed to read to end offsets", e);
             }
             checkpoints = checkpointHandler.checkpoints();
-            synchronized (this) {
+            synchronized (lock) {
                 // A close() once the read was done: the reader is not started.
                 throwIfClosedDuringInit();
                 // Started under the lock that close() marks the cache closed under, so that a
@@ -510,7 +513,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
             // rather than fail for good on a cache that init cannot be tried again on. No close()
             // changes the lifecycle while the handler runs, as each waits for init or is left to
             // init's end.
-            synchronized (this) {
+            synchronized (lock) {
                 lifecycle = Lifecycle.READY;
             }
         }
@@ -553,7 +556,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
     private int waitUntilEndOffsets() throws CacheException {
         CompletableFuture<Integer> future = new CompletableFuture<>();
         boolean wake;
-        synchronized (this) {
+        synchronized (lock) {
             throwIfReaderStopped();
             syncCallbacks.add(future);
             wake = readerIdle;
@@ -583,12 +586,12 @@ public class KafkaCache<K, V> implements Cache<K, V> {
         }
     }
 
-    // Guarded by this.
+    // Guarded by lock.
     // Fails once no reader will read, as the reader thread has died or the cache was closed,
     // with what the thread died of, if it did.
     private void throwIfReaderStopped() throws CacheException {
         if (readerStopped) {
-            synchronized (this) {
+            synchronized (lock) {
                 throw readerStoppedException();
             }
         }
@@ -1105,9 +1108,9 @@ public class KafkaCache<K, V> implements Cache<K, V> {
     private void closeClients() {
         Consumer<byte[], byte[]> oldConsumer;
         Producer<byte[], byte[]> oldProducer;
-        // Taken under this, so that a close() stopping init finds the clients all there or all
+        // Taken under lock, so that a close() stopping init finds the clients all there or all
         // gone, but closed outside it, as closing the producer may wait on its sends.
-        synchronized (this) {
+        synchronized (lock) {
             oldConsumer = consumer;
             oldProducer = producer;
             kafkaTopicReader = null;
@@ -1132,7 +1135,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
 
     @Override
     public void close() throws IOException {
-        synchronized (this) {
+        synchronized (lock) {
             Thread current = Thread.currentThread();
             // An init whose reader has not started stops, on whichever thread close() is.
             if (lifecycle == Lifecycle.INITIALIZING) {
@@ -1156,7 +1159,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
             boolean interrupted = false;
             while (initThread != null) {
                 try {
-                    wait();
+                    lock.wait();
                 } catch (InterruptedException e) {
                     interrupted = true;
                 }
@@ -1186,17 +1189,17 @@ public class KafkaCache<K, V> implements Cache<K, V> {
         closeRest();
     }
 
-    // Under this: closes the cache before init has made it ready, so that no init follows and
+    // Under lock: closes the cache before init has made it ready, so that no init follows and
     // the syncs waiting for one fail.
     private void markClosedBeforeReady() {
         // The failure first, as a CLOSED cache with none was ready, to readers without the lock.
         initFailure = new CacheException(
             "The cache for " + clientId + " was closed before it was initialized");
         lifecycle = Lifecycle.CLOSED;
-        notifyAll();
+        lock.notifyAll();
     }
 
-    // Under this: stops an init under way, so that it fails soon. Its read stops, as does a
+    // Under lock: stops an init under way, so that it fails soon. Its read stops, as does a
     // blocking call of its consumer before then, as making the reader finds the partitions; one
     // not yet begun is not begun, as init checks for a close once it has made the reader.
     private void stopInit() {
@@ -1246,7 +1249,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
      *     close
      */
     public void waitForInit() throws InterruptedException {
-        synchronized (this) {
+        synchronized (lock) {
             while (lifecycle != Lifecycle.READY) {
                 if (initFailure != null) {
                     throw new CacheException(
@@ -1256,7 +1259,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
                     // Closed once ready, as no failure says otherwise.
                     return;
                 }
-                wait();
+                lock.wait();
             }
         }
     }
@@ -1503,7 +1506,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
         @Override
         protected void doWork() {
             int numCallbacks;
-            synchronized (KafkaCache.this) {
+            synchronized (lock) {
                 numCallbacks = syncCallbacks.size();
             }
 
@@ -1532,7 +1535,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
 
             // A sync that came during the read, which did not wake it, is read for next, rather
             // than wait on the idle poll. From here, under the same lock, a sync wakes that poll.
-            synchronized (KafkaCache.this) {
+            synchronized (lock) {
                 if (!syncCallbacks.isEmpty()) {
                     return;
                 }
@@ -1546,7 +1549,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
                 }
                 poll();
             } finally {
-                synchronized (KafkaCache.this) {
+                synchronized (lock) {
                     readerIdle = false;
                 }
             }
@@ -1602,7 +1605,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
          * thread died of, if it did. Called by the thread as it stops, once.
          */
         private void stopSyncs(Throwable failure) {
-            synchronized (KafkaCache.this) {
+            synchronized (lock) {
                 readerStopped = true;
                 readerFailure = failure;
                 CacheException error = readerStoppedException();
@@ -1621,7 +1624,7 @@ public class KafkaCache<K, V> implements Cache<K, V> {
         }
 
         private void completeCallbacks(int numCallbacks, int count, Throwable error) {
-            synchronized (KafkaCache.this) {
+            synchronized (lock) {
                 // Only invoke exactly the number of callbacks we found before the read to log end
                 // since it is possible for another write + sync to sneak in the meantime
                 for (int i = 0; i < numCallbacks; i++) {

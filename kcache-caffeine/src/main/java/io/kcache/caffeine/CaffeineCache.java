@@ -16,7 +16,6 @@
  */
 package io.kcache.caffeine;
 
-import com.github.benmanes.caffeine.cache.CacheWriter;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.RemovalCause;
@@ -63,13 +62,12 @@ public class CaffeineCache<K, V> extends InMemoryCache<K, V> {
     private com.github.benmanes.caffeine.cache.Cache<K, V> createCache(
         Integer maximumSize, Duration expireAfterWrite
     ) {
+        // Evictions (size or expiry) are mirrored to the delegate atomically
+        // with the removal from the Caffeine cache.  Explicit writes and
+        // removals are mirrored via the asMap() compute methods below.
         Caffeine<K, V> caffeine = Caffeine.newBuilder()
-            .writer(new CacheWriter<K, V>() {
-                public void write(K key, V value) {
-                    delegate().put(key, value);
-                }
-
-                public void delete(K key, V value, RemovalCause cause) {
+            .evictionListener((K key, V value, RemovalCause cause) -> {
+                if (key != null && value != null) {
                     delegate().remove(key, value);
                 }
             });
@@ -114,26 +112,43 @@ public class CaffeineCache<K, V> extends InMemoryCache<K, V> {
     @Override
     public V put(final K key, final V value) {
         final V originalValue = get(key);
-        cache.put(key, value);
+        write(key, value);
         return originalValue;
     }
 
     @Override
     public void putAll(Map<? extends K, ? extends V> entries) {
-        cache.putAll(entries);
+        entries.forEach(this::write);
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public V remove(final Object key) {
         final V originalValue = get(key);
         if (key != null) {
-            cache.invalidate(key);
+            delete((K) key);
         }
         return originalValue;
     }
 
     @Override
     public void clear() {
-        cache.invalidateAll();
+        for (K key : cache.asMap().keySet()) {
+            delete(key);
+        }
+    }
+
+    private void write(K key, V value) {
+        cache.asMap().compute(key, (k, oldValue) -> {
+            delegate().put(k, value);
+            return value;
+        });
+    }
+
+    private void delete(K key) {
+        cache.asMap().computeIfPresent(key, (k, oldValue) -> {
+            delegate().remove(k, oldValue);
+            return null;
+        });
     }
 }
